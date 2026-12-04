@@ -92,36 +92,39 @@ func getPkgErrorsStacktrace(err error, context int, appPackagePrefixes []string)
 	return &Stacktrace{Frames: frames}
 }
 
-// GetOrNewStacktrace tries to get stacktrace from err as an interface of github.com/pkg/errors, or else NewStacktrace()
+// GetOrNewStacktrace returns the stack err reports through a StackTrace method,
+// in github.com/pkg/errors' form or as []runtime.Frame. When err has no such
+// method, or it reports no frames, it returns NewStacktrace(skip+1, ...): the
+// stack where the error is being reported.
 func GetOrNewStacktrace(err error, skip int, context int, appPackagePrefixes []string) *Stacktrace {
-	// Try to extract stacktrace from errors.WithStack
-	pkgErrorsStacktrace := getPkgErrorsStacktrace(err, context, appPackagePrefixes)
-	if pkgErrorsStacktrace != nil {
-		return pkgErrorsStacktrace
+	if st := getPkgErrorsStacktrace(err, context, appPackagePrefixes); st != nil && len(st.Frames) > 0 {
+		return st
 	}
+	if st := getFramesStacktrace(err, context, appPackagePrefixes); st != nil && len(st.Frames) > 0 {
+		return st
+	}
+	return NewStacktrace(skip+1, context, appPackagePrefixes)
+}
 
+// getFramesStacktrace returns the stack err reports as []runtime.Frame, or nil
+// if it has no such method.
+func getFramesStacktrace(err error, context int, appPackagePrefixes []string) *Stacktrace {
 	type stackTracer interface {
 		StackTrace() []runtime.Frame
 	}
 	stacktrace, ok := err.(stackTracer)
 	if !ok {
-		return NewStacktrace(skip+1, context, appPackagePrefixes)
+		return nil
 	}
 	var frames []*StacktraceFrame
 	for _, f := range stacktrace.StackTrace() {
-		pc := uintptr(f.PC) - 1
-		fn := runtime.FuncForPC(pc)
-		var fName string
-		var file string
-		var line int
-		if fn != nil {
-			file, line = fn.FileLine(pc)
-			fName = fn.Name()
-		} else {
-			file = "unknown"
-			fName = "unknown"
+		// The frame already names its function, file and line, inlined
+		// calls included, which looking its PC up again would lose.
+		fName, file := f.Function, f.File
+		if fName == "" {
+			fName, file = "unknown", "unknown"
 		}
-		frame := NewStacktraceFrame(pc, fName, file, line, context, appPackagePrefixes)
+		frame := NewStacktraceFrame(f.PC, fName, file, f.Line, context, appPackagePrefixes)
 		if frame != nil {
 			frames = append([]*StacktraceFrame{frame}, frames...)
 		}

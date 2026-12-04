@@ -83,7 +83,7 @@ func TestStacktraceFrame(t *testing.T) {
 	if f.Module != thisPackage {
 		t.Error("incorrect Module:", f.Module)
 	}
-	if f.Lineno != 16 {
+	if f.Lineno != 18 {
 		t.Error("incorrect Lineno:", f.Lineno)
 	}
 	if f.InApp != !runningInVendored {
@@ -171,15 +171,12 @@ func derivePackage() (file, pack string) {
 		}
 	}
 
-	// Now derive package name
-	dir := filepath.Dir(callerFile)
-
-	dirPkg, err := build.ImportDir(dir, build.AllowBinary)
-	if err != nil {
-		return
-	}
-
-	pack = dirPkg.ImportPath
+	// Now derive package name from the caller's function, which names it
+	// in module mode as well as under GOPATH.
+	pc, _, _, _ := runtime.Caller(1)
+	name := runtime.FuncForPC(pc).Name()
+	slash := strings.LastIndex(name, "/") + 1
+	pack = name[:slash+strings.Index(name[slash:], ".")]
 	return
 }
 
@@ -248,5 +245,57 @@ func TestFileContext(t *testing.T) {
 		if cacheLen != i+1 {
 			t.Errorf("%d: result was not cached; len=%d", i, cacheLen)
 		}
+	}
+}
+
+// framesError reports its stack as []runtime.Frame.
+type framesError struct{ frames []runtime.Frame }
+
+func (e framesError) Error() string { return "frames" }
+
+func (e framesError) StackTrace() []runtime.Frame { return e.frames }
+
+// pkgStackError reports its stack in github.com/pkg/errors' form.
+type pkgStackError struct{ stack errors.StackTrace }
+
+func (e pkgStackError) Error() string { return "pkg stack" }
+
+func (e pkgStackError) StackTrace() errors.StackTrace { return e.stack }
+
+func recordFrames() []runtime.Frame {
+	pcs := make([]uintptr, 32)
+	frames := runtime.CallersFrames(pcs[:runtime.Callers(1, pcs)])
+	var out []runtime.Frame
+	for {
+		f, more := frames.Next()
+		out = append(out, f)
+		if !more {
+			return out
+		}
+	}
+}
+
+func TestGetOrNewStacktrace(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want string // the innermost frame's function, in this package
+	}{
+		{name: "[]runtime.Frame", err: framesError{frames: recordFrames()}, want: "recordFrames"},
+		{name: "no []runtime.Frame falls back to the caller's stack", err: framesError{}, want: "TestGetOrNewStacktrace.func1"},
+		{name: "no pkg/errors frames falls back to the caller's stack", err: pkgStackError{}, want: "TestGetOrNewStacktrace.func1"},
+		{name: "no StackTrace falls back to the caller's stack", err: fmt.Errorf("plain"), want: "TestGetOrNewStacktrace.func1"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			st := GetOrNewStacktrace(tc.err, 0, 0, nil)
+			if st == nil || len(st.Frames) == 0 {
+				t.Fatalf("no frames: %+v", st)
+			}
+			f := st.Frames[len(st.Frames)-1]
+			if got, want := f.Module+"."+f.Function, "github.com/customerio/raven-go."+tc.want; got != want {
+				t.Errorf("innermost frame is %s, want %s", got, want)
+			}
+		})
 	}
 }
